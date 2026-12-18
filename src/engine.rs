@@ -204,6 +204,7 @@ pub struct Engine {
     pub rate5: AtomicU64,
     pub low_water: usize,
     pub started: Instant,
+    checkpoint: Mutex<()>,
     dirty_q: AtomicBool,
     dirty_h: AtomicBool,
     dirty_s: AtomicBool,
@@ -411,6 +412,7 @@ impl Engine {
             jobs_failed: AtomicU64::new(0),
             rate5: AtomicU64::new(0),
             started: Instant::now(),
+            checkpoint: Mutex::new(()),
             dirty_q: AtomicBool::new(true),
             dirty_h: AtomicBool::new(true),
             dirty_s: AtomicBool::new(false),
@@ -555,6 +557,14 @@ impl Engine {
             files: parsed.files.len() as u32,
             password,
         };
+        // Commit the addition before publishing it to workers or acknowledging it.
+        // Extend the last checkpoint, not the live queue: a job may have moved
+        // into history in memory without its history record reaching disk yet.
+        let _checkpoint = self.checkpoint.lock().unwrap();
+        if let Err(e) = self.commit_add(&m) {
+            let _ = fs::remove_file(self.nzb_path(&nzo));
+            return Err(format!("cannot store queue: {e}"));
+        }
         let mut st = self.store.lock().unwrap();
         let pos = st.queue.iter().position(|e| e.m.prio < prio).unwrap_or(st.queue.len());
         st.queue.insert(pos, Entry { m, run: None, loading: false });
@@ -1112,7 +1122,23 @@ impl Engine {
 
     // ---------- persistence ----------
 
+    fn commit_add(&self, m: &Meta) -> io::Result<()> {
+        let path = self.cfg.state_dir.join("queue.json");
+        let mut q: QueueFile = match fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => QueueFile {
+                queue: vec![],
+                paused: self.paused.load(Relaxed),
+                limit: conn::LIMIT.rate.load(Relaxed),
+            },
+            Err(e) => return Err(e),
+        };
+        q.queue.push(m.clone());
+        write_atomic(&path, &serde_json::to_vec(&q)?)
+    }
+
     fn save(&self) {
+        let _checkpoint = self.checkpoint.lock().unwrap();
         let dq = self.dirty_q.swap(false, Relaxed);
         let dh = self.dirty_h.swap(false, Relaxed);
         let ds = self.dirty_s.swap(false, Relaxed);
